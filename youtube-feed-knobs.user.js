@@ -1,0 +1,1017 @@
+// ==UserScript==
+// @name         YouTube feed knobs
+// @namespace    learning-feed
+// @version      0.20
+// @description  Sliders that re-rank and filter the videos on your YouTube home page
+// @match        https://www.youtube.com/*
+// @match        https://m.youtube.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_cookie
+// @connect      www.googleapis.com
+// @connect      en.wikipedia.org
+// @noframes
+// ==/UserScript==
+(() => {
+  'use strict';
+  const KEY = 'feedKnobs1';
+  const DEF = { learn: 3, distract: 3, fresh: 0, popular: 0, length: 0, surprise: 0,
+    min: 0, max: 0, mins: {}, minTotal: '', regions: [], langs: {}, ints: {}, share: 0, boost: {}, vibe: [], slice: 3, sideways: false, pie: {}, off: {}, saveSeen: true, dial: {}, readTags: false, rescue: false, limit: true, view: 'grid', cols: 0, gap: 12, lines: 2, thumbs: true, count: 48, hideDistract: true, badges: true, q: '', mix: {}, apiKey: '', goal: 30, scrolls: 15, recipes: {},
+    learnWords: 'how, explained, tutorial, lecture, course, guide, why, math, science, learn, problem solving',
+    badWords: 'gameplay, gaming, minecraft, fortnite, prank, reaction, drama, meme, vlog' };
+  let S = { ...DEF };
+  try { S = { ...DEF, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch {}
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
+
+  const CARD = 'ytd-video-renderer, ytm-compact-video-renderer, ytd-rich-item-renderer, ytm-rich-item-renderer, ytm-video-with-context-renderer';
+  const SHELF = 'ytd-rich-section-renderer, ytm-rich-section-renderer, ytm-reel-shelf-renderer';
+  const lvl = k => S.mix[k] ?? (k === 'type:short' ? 'hide' : '0');
+  const noShorts = () => lvl('type:short') === 'hide';
+  const SCRIPTS = { Japanese: /[\p{Script=Hiragana}\p{Script=Katakana}]/u, Korean: /\p{Script=Hangul}/u, Chinese: /\p{Script=Han}/u, Arabic: /\p{Script=Arabic}/u, Russian: /\p{Script=Cyrillic}/u, Hindi: /\p{Script=Devanagari}/u, Hebrew: /\p{Script=Hebrew}/u, Greek: /\p{Script=Greek}/u, Thai: /\p{Script=Thai}/u, Bangla: /\p{Script=Bengali}/u, Tamil: /\p{Script=Tamil}/u };
+  const WORDS = { Turkish: /(^| )(ve|bir|için|nasıl|neden)( |$)/i, Portuguese: /(^| )(não|uma|você|como fazer|porque)( |$)/i, Italian: /(^| )(il|gli|che|perché|della|sono)( |$)/i, Indonesian: /(^| )(yang|dan|cara|untuk|dengan)( |$)/i, French: /(^| )(le|les|des|une|est|pour|avec|comment|pourquoi)( |$)/i, Spanish: /(^| )(el|los|las|una|para|cómo|qué|por|con)( |$)/i, German: /(^| )(der|die|das|und|ist|nicht|wie|mit|ein)( |$)/i };
+  const language = t => [SCRIPTS, WORDS].flatMap(Object.entries).find(([, re]) => re.test(t))?.[0] || 'English';
+  let passing = 0, next = 0;
+  const place = new Map();
+  const getJSON = k => { try { return JSON.parse(localStorage.getItem(k)) || {}; } catch { return {}; } };
+  const stats = getJSON('fkStats2');               // only what YouTube offers on the home page
+  const counted = new Set();
+  function offered(id, x) {                         // once per video per page load
+    if (location.pathname !== '/' || counted.has(id)) return;
+    counted.add(id);
+    const old = stats[id];
+    stats[id] = { date: new Date().toISOString().slice(0, 10), t: Date.now(), times: 0, ...old, ...x };
+    stats[id].times++; stats[id].last = Date.now();
+  }
+  const seen = new Map(), dice = new Map(), allowed = new Set(), held = new Map();
+
+  function el(tag, props = {}, ...kids) {           // YouTube blocks innerHTML
+    const n = Object.assign(document.createElement(tag), props);
+    n.append(...kids);
+    return n;
+  }
+  function textOf(card) {
+    const out = [], w = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) {
+      const t = w.currentNode;
+      if (!t.parentElement.closest('.fk-badge, .fk-chips, style, script') && t.data.trim()) out.push(t.data.trim());
+    }
+    return out.join('\n');
+  }
+  const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+  const store = (k, x) => { try { localStorage.setItem(k, JSON.stringify(x)); } catch {} };
+  const lib = load('fkLib', {}), api = load('fkApi', {}), want = new Set();
+  const CATS = { music: /official (music )?video|lyrics|\bsong\b|album|\bmix\b|lofi|official artist/i,
+    education: /explained|lecture|course|tutorial|lesson|how (to|does)|math|physics|history of/i,
+    gaming: /gameplay|gaming|minecraft|fortnite|walkthrough|speedrun/i,
+    tech: /programming|coding|software|linux|python|\bAI\b|tech/i,
+    news: /\bnews\b|breaking|election/i, other: /(?!)/ };
+  const API_CATS = { 10: 'music', 27: 'education', 28: 'tech', 20: 'gaming', 25: 'news' };
+  const TYPES = ['video', 'short', 'post', 'playlist', 'live', 'games'];
+  const vid = href => href.match(/(?:v=|shorts\/)([\w-]{11})/)?.[1];
+  function enrich(v, card) {
+    const id = vid(v.href), hint = card?.querySelector('[aria-label*="Artist"]') ? ' official artist' : '';
+    v.id = id;
+    v.type = v.short ? 'short' : /[?&]list=/.test(v.href) ? 'playlist' : /\bwatching\b|^LIVE$/m.test(v.text) ? 'live' : 'video';
+    const note = card && [...card.querySelectorAll('badge-shape, ytm-thumbnail-overlay-time-status-renderer')].some(b => /\d:\d\d/.test(b.textContent) && b.querySelector('svg, c3-icon'));
+    v.cat = api[id]?.cat || (note || /♪|deep house|\bremix\b|chill ?out|relaxing music|\bfeat\.|\bplaylist\b/i.test(v.text) ? 'music' : '') || Object.keys(CATS).find(k => CATS[k].test(v.text + hint)) || 'other';
+    v.tags = api[id]?.tags || '';
+    if (S.apiKey && id && !api[id]) want.add(id);
+    return v;
+  }
+  let asking = false;
+  function askApi() {                               // optional: exact categories and tags
+    if (asking || !S.apiKey || !want.size || typeof GM_xmlhttpRequest !== 'function') return;
+    const ids = [...want].slice(0, 50); asking = true;
+    GM_xmlhttpRequest({ url: 'https://www.googleapis.com/youtube/v3/videos?part=snippet&id=' + ids.join() + '&key=' + encodeURIComponent(S.apiKey),
+      onload: r => {
+        asking = false;
+        if (r.status !== 200) return say('API key problem (' + r.status + '). Using guesses.');
+        ids.forEach(i => { want.delete(i); api[i] = { cat: 'other' }; });
+        JSON.parse(r.responseText).items.forEach(x => api[x.id] = { cat: API_CATS[x.snippet.categoryId] || 'other', tags: (x.snippet.tags || []).join(' '), lang: x.snippet.defaultAudioLanguage ? new Intl.DisplayNames(['en'], { type: 'language' }).of(x.snippet.defaultAudioLanguage.split('-')[0]) : '' });
+        store('fkApi', api); later();
+      }, onerror: () => { asking = false; } });
+  }
+  // search syntax: word "a phrase" -not a OR b t*e title:x cat:music type:post tag:x len:8-20 age:<30 views:>1000
+  function matchQuery(v, q) {
+    const test = tok => {
+      const [, neg, field, raw] = tok.match(/^(-?)(?:(\w+):)?(.*)$/);
+      const val = raw.replace(/"/g, '').toLowerCase();
+      let hit;
+      if (['len', 'age', 'views'].includes(field)) {
+        const n = field === 'len' ? (v.secs == null ? null : v.secs / 60) : v[field];
+        const r = val.match(/^([<>]?)([\d.]+)(?:-([\d.]+))?$/);
+        hit = !!r && n != null && (r[3] ? n >= r[2] && n <= r[3] : r[1] === '<' ? n < r[2] : r[1] === '>' ? n > r[2] : Math.round(n) == r[2]);
+      } else if (field === 'cat' || field === 'type') hit = v[field === 'cat' ? 'cat' : 'type'] === val;
+      else {
+        const hay = String(field === 'title' ? v.title : field === 'tag' ? v.tags : v.text + ' ' + v.tags).toLowerCase();
+        if (!val.includes('*')) hit = hay.includes(val);
+        else hit = new RegExp('(^|[^\\p{L}\\p{N}])' + val.split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[\\p{L}\\p{N}]*') + '($|[^\\p{L}\\p{N}])', 'u').test(hay);
+      }
+      return neg ? !hit : hit;
+    };
+    const toks = q.match(/-?(?:\w+:)?(?:"[^"]*"|\S+)/g) || [];
+    const groups = [];
+    toks.forEach((t, i) => { if (t === 'OR') return; if (toks[i - 1] === 'OR' && groups.length) groups.at(-1).push(t); else groups.push([t]); });
+    return groups.every(g => g.some(test));
+  }
+
+  const POST = 'ytd-post-renderer, ytd-backstage-post-renderer, ytd-backstage-post-thread-renderer, ytm-backstage-post-renderer, ytm-backstage-post-thread-renderer, a[href*="/post/"]';
+  function read(card) {
+    const a = card.querySelector('a[href*="/watch?"], a[href*="/shorts/"]');
+    if (card.matches('[is-post]') || card.querySelector(POST)) {
+      const t = textOf(card), href = card.querySelector('a[href*="/post/"]')?.getAttribute('href') || t.slice(0, 80);
+      return { href, title: t.split('\n')[0], text: t, type: 'post', cat: 'other', tags: '', secs: null, views: null, age: null, short: false };
+    }
+    if (!a) return null;
+    const href = a.getAttribute('href');
+    const text = textOf(card);
+    const title = (card.querySelector('h3, #video-title, .media-item-headline')?.textContent || text.split('\n')[0] || '').trim();
+    const d = text.match(/^(?:(\d+):)?(\d{1,2}):(\d{2})$/m);
+    const v = text.match(/([\d.,]+)\s*([KMB])?\s*views/i);
+    const g = text.match(/(\d+)\s*(second|minute|month|mo|hour|day|week|year|s|m|h|d|w|y)s?\s+ago/i);
+    const days = { second: 0, s: 0, minute: 0, m: 0, hour: .04, h: .04, day: 1, d: 1, week: 7, w: 7, month: 30, mo: 30, year: 365, y: 365 };
+    return enrich({ href, title, text,
+      short: href.includes('/shorts/'),
+      secs: d ? (+d[1] || 0) * 3600 + +d[2] * 60 + +d[3] : null,
+      views: v ? parseFloat(v[1].replace(/,/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[(v[2] || '').toUpperCase()] || 1) : null,
+      age: g ? +g[1] * days[g[2].toLowerCase()] : null }, card);
+  }
+  const matches = (text, list) => list.split(',').map(w => w.trim()).filter(Boolean).filter(w =>
+    new RegExp('(^|[^\\p{L}\\p{N}])' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu').test(text));
+  const clamp = x => Math.max(-1, Math.min(1, x));
+
+  function judge(v) {
+    const good = matches(v.text, S.learnWords), bad = matches(v.text, S.badWords);
+    let why = null;
+    const levels = [lvl('type:' + v.type), lvl('cat:' + v.cat), (p => p === undefined ? '0' : p ? String(p / 25) : 'hide')(S.langs[api[v.id]?.lang || language(v.title)])];
+    if (S.q && !matchQuery(v, S.q)) why = 'search';
+    else if (levels.includes('hide')) why = 'type, category or language set to hide';
+    else if (S.hideDistract && bad.length && !(S.rescue && good.length)) why = 'matched "' + bad[0] + '"';
+    else if (S.min && v.secs !== null && v.secs < S.min * 60) why = 'under ' + S.min + ' min';
+    else if (S.max && v.secs !== null && v.secs > S.max * 60) why = 'over ' + S.max + ' min';
+    if (!dice.has(v.href)) dice.set(v.href, Math.random() * 2 - 1);
+    const parts = {
+      preference: levels.reduce((a, l) => a + (+l || 0), 0),
+      learning: S.learn * Math.min(good.length, 2) / 2,
+      distraction: -S.distract * Math.min(bad.length, 2) / 2,
+      age: v.age === null ? 0 : S.fresh * clamp(1 - 2 * Math.log10(v.age + 1) / Math.log10(3650)),
+      views: v.views === null ? 0 : S.popular * clamp((Math.log10(v.views + 1) - 5) / 2),
+      length: v.secs === null ? 0 : S.length * clamp(Math.log((v.secs + 1) / 600) / Math.log(6)),
+      wanted: 3 * Object.keys(S.boost).filter(w => has(v.text, w)).length,
+      surprise: S.surprise * dice.get(v.href) };
+    const score = Object.values(parts).reduce((a, b) => a + b, 0);
+    const note = Object.entries(parts).filter(([, n]) => Math.abs(n) >= .05)
+      .map(([k, n]) => k + ' ' + (n > 0 ? '+' : '') + n.toFixed(1)).join(', ');
+    const low = Object.entries(parts).find(([k, n]) => (S.mins[k] ?? '') !== '' && n < +S.mins[k]);
+    if (!why && low) why = low[0] + ' below minimum';
+    if (!why && S.minTotal !== '' && score < +S.minTotal) why = 'total score below ' + S.minTotal;
+    return { why, score, label: 'Score ' + score.toFixed(1) + (note ? ' (' + note + ')' : '') };
+  }
+
+  const touched = new Set();
+  function style(node, prop, val) {
+    if (node.style.getPropertyValue(prop) !== val) node.style.setProperty(prop, val, prop === 'display' && val === 'none' ? 'important' : '');
+    touched.add(node);
+  }
+  function reset() {
+    touched.forEach(n => { n.style.removeProperty('order'); n.style.removeProperty('display'); n.style.removeProperty('flex-direction'); n.style.removeProperty('grid-template-columns'); n.style.removeProperty('grid-column'); });
+    touched.clear(); mine.forEach(c => c.remove()); mine = []; homeSig = ''; home.remove();
+    document.querySelectorAll('.fk-gridded').forEach(n => n.classList.remove('fk-gridded'));
+    document.querySelectorAll('.fk-badge, .fk-chips').forEach(b => b.remove());
+  }
+
+  function apply() {
+    if (noShorts() && location.pathname.startsWith('/shorts/')) return location.replace('/');
+    const home = ['/', '/results'].includes(location.pathname);
+    document.documentElement.classList.toggle('fk-on', home);
+    if (!home) {
+      drawHome();
+      return reset();
+    }
+    held.clear(); passing = 0;
+    const groups = new Map(), shown = [];
+    for (const card of document.querySelectorAll(CARD)) {
+      if (card.parentElement.closest(CARD + ',' + SHELF)) { card.dataset.fk = 1; continue; }
+      const v = read(card);
+      if (!groups.has(card.parentElement)) groups.set(card.parentElement, []);
+      const j = v ? judge(v) : null;
+      if (v && !seen.has(v.href)) seen.set(v.href, seen.size);
+      const hide = j?.why && !allowed.has(v.href);
+      if (S.saveSeen && v?.id && !v.short) lib[v.id] ||= { href: '/watch?v=' + v.id, title: v.title, text: v.text, secs: v.secs, views: v.views, age: v.age, type: v.type, cat: v.cat, tags: v.tags };
+      if (hide && j.why !== 'search') held.set(v.href, { title: v.title, why: j.why });
+      style(card, 'display', hide ? 'none' : '');
+      if (v && !hide && v.type !== 'post') passing++;
+      const interest = v ? interestOf(v) : 'none';
+      if (v) offered(v.id || v.href, { hidden: !!hide, kind: intent(v), topics: topicsOf(v).slice(0, 8), interest, title: v.title, type: v.type, category: v.cat, language: api[v.id]?.lang || language(v.title), seconds: v.secs ?? '' });
+      card.dataset.fk = 1;
+      let badge = card.querySelector('.fk-badge');
+      if (j && S.badges) {
+        if (!badge) card.append(badge = el('div', { className: 'fk-badge' }));
+        if (badge.textContent !== j.label) badge.textContent = j.label;
+      } else badge?.remove();
+      // sort inside batches of 24 so videos don't jump around as you scroll
+      const topics = v ? topicsOf(v) : [];
+      chips(card, topics, v);
+      const item = { card, topics, kind: v ? intent(v) : '', text: v ? v.text + ' ' + (tagCache[v.id] || []).join(' ') : '', href: v?.href, title: v?.title, interest, score: j ? j.score : -999 };
+      groups.get(card.parentElement).push(item);
+      if (v && !hide && v.type !== 'post' && location.pathname === '/') shown.push(item);
+    }
+    limitInterests(shown);
+    dialTopics(shown); readTags();
+    if (S.pieOn) {
+      const total = Object.keys(INTENTS).reduce((a, k) => a + (S.pie[k] ?? 25), 0) || 1;
+      for (const k of Object.keys(INTENTS)) {
+        const mineOf = shown.filter(x => x.card.style.display !== 'none' && x.kind === k).sort((a, b) => b.score - a.score);
+        mineOf.slice(Math.round((S.pie[k] ?? 25) / total * shown.length)).forEach(x => {
+          if (allowed.has(x.href)) return;
+          style(x.card, 'display', 'none'); passing--;
+          held.set(x.href, { title: x.title, why: 'over the pie share for ' + k });
+        });
+      }
+    }
+    for (const [parent, list] of groups) {
+      if (location.pathname === '/') parent.classList.toggle('fk-gridded', S.view === 'grid');
+      if (!parent.classList.contains('fk-gridded') && !/flex|grid/.test(getComputedStyle(parent).display)) { style(parent, 'display', 'flex'); style(parent, 'flex-direction', 'column'); }
+      // placed videos stay put; only new arrivals are ranked, after them
+      list.filter(x => x.href && !place.has(x.href)).sort((a, b) => b.score - a.score).forEach(x => place.set(x.href, next++));
+      list.forEach(x => style(x.card, 'order', String(x.href ? place.get(x.href) * 1000 : 1e8)));
+      const cards = new Set(list.map(x => x.card));
+      for (const child of parent.children) if (!cards.has(child) && !child.matches('.fk-card')) style(child, 'order', '1000000000');  // keep the loader last
+    }
+    document.querySelectorAll(SHELF).forEach(s =>
+      style(s, 'display', (noShorts() && s.querySelector('a[href*="/shorts/"]')) ||
+        (lvl('type:post') === 'hide' && s.querySelector('[is-post], ' + POST)) ||
+        (S.mix['type:games'] === 'hide' && s.querySelector('ytd-mini-game-card-view-model, a[href*="/playables"]')) ? 'none' : ''));
+    document.querySelectorAll(SHELF).forEach(shelf => shelf.querySelectorAll('a[href*="/shorts/"]').forEach(a => {
+      const id = vid(a.getAttribute('href')), title = a.title || a.textContent.trim();
+      if (id) offered(id, { title, type: 'short', category: 'other', language: title ? language(title) : 'unknown', seconds: '' });
+    }));
+    Object.keys(lib).slice(0, -500).forEach(k => delete lib[k]);
+    store('fkLib', lib); Object.keys(stats).slice(0, -3000).forEach(k => delete stats[k]); store('fkStats2', stats); askApi();
+    drawHeld();
+    drawHome();
+    panel.firstChild.dataset.state = passing + ' shown, ' + held.size + ' hidden';
+  }
+
+  const words = getJSON('fkWords'), asked = new Set();
+  function keywords(t) {                            // the topic's name, plus what Wikipedia files under it
+    if (!words[t] && !asked.has(t)) {
+      asked.add(t);
+      wiki('list=categorymembers&cmlimit=300&cmtype=subcat|page&cmtitle=' + encodeURIComponent('Category:' + t)).then(q => {
+        words[t] = q.categorymembers.map(x => x.title.replace(/^Category:| \(.*\)$/g, '')); store('fkWords', words); later();
+      }).catch(() => {});
+    }
+    return [t, ...(words[t] || [])].filter(w => w.length > 3);
+  }
+  function interestOf(v) {
+    if (S.ints[pool[v.id]?.topic] !== undefined) return pool[v.id].topic;
+    const text = v.title + ' ' + v.tags;
+    return Object.keys(S.ints).find(t => matches(text, keywords(t).map(w => w.replace(/,/g, ' ')).join(','))) || 'none';
+  }
+  function limitInterests(items) {                  // keep the best-scoring ones up to each share
+    if (!S.limit) return;
+    const total = items.length;
+    for (const [t, share] of Object.entries(S.ints))
+      items.filter(x => x.interest === t).sort((a, b) => b.score - a.score).slice(Math.round(share / 100 * total)).forEach(x => {
+        if (allowed.has(x.href)) return;
+        style(x.card, 'display', 'none'); passing--;
+        held.set(x.href, { title: x.title, why: 'over the ' + share + '% share for ' + t });
+      });
+  }
+
+  // topics actually present in the feed: words from titles and channel names, plus tags if you allow it
+  const STOP = new Set('the and for with this that you your how what why when who from are was were not new all one can will have has had just like more most than into about over after before video videos official full part ever best worst top views view ago day days week weeks month months year years hour hours minute minutes subscribers verified watching live possible very makes making thing things actually really only been its his her they them our out get got make made does did score'.split(' '));
+  const tagCache = getJSON('fkTags'), queue = new Set(), dialBox = el('div');
+  let reading = false;
+  function topicsOf(v) {
+    const lines = v.text.split('\n').filter(l => !/\bviews\b|\bago$|^[\d:. •|]+$/i.test(l));
+    const words = [...new Intl.Segmenter(undefined, { granularity: 'word' }).segment(lines.join(' '))].filter(w => w.isWordLike).map(w => w.segment)
+      .filter(w => !/^\d/.test(w) && (w.length >= 4 || /^\p{Lu}{2,3}$/u.test(w) || (w.length >= 2 && !/\p{Script=Latin}/u.test(w)))).map(w => w.toLowerCase()).filter(w => !STOP.has(w));
+    if (S.readTags && v.id && !tagCache[v.id]) queue.add(v.id);
+    return [...new Set([...(tagCache[v.id] || []), ...words])];
+  }
+  async function readTags() {                       // one page at a time, to stay gentle
+    if (reading || !S.readTags) return;
+    reading = true;
+    for (const id of queue) {
+      try {
+        const html = (await (await fetch('/watch?v=' + id)).text()).replace(/\\x([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+        tagCache[id] = JSON.parse(html.match(/"keywords":(\[.*?\])/)?.[1] || '[]').slice(0, 10).map(t => t.toLowerCase());
+      } catch { tagCache[id] = []; }
+      queue.delete(id); store('fkTags', tagCache); later();
+      await new Promise(r => setTimeout(r, 1200));
+    }
+    reading = false;
+  }
+  const alias = getJSON('fkAlias');
+  const whole = (text, w) => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(w) ? text.toLowerCase().includes(w)
+    : new RegExp('(^|[^\\p{L}\\p{N}])' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '($|[^\\p{L}\\p{N}])', 'iu').test(text);
+  const has = (text, t) => [t, ...(alias[t] || [])].some(w => whole(text, w));
+  function translate(t) {                           // so "chess" also blocks the word in other languages
+    if (alias[t]) return;
+    const keep = ['ar', 'fr', 'es', 'de', 'ru', 'tr', 'hi', 'ja', 'zh', 'pt', 'it', ...Object.keys(S.langs).map(l => LANG[l])];
+    wiki('prop=langlinks&lllimit=500&redirects=1&titles=' + encodeURIComponent(t[0].toUpperCase() + t.slice(1))).then(q => {
+      alias[t] = (Object.values(q.pages)[0].langlinks || []).filter(x => keep.includes(x.lang)).map(x => x['*'].toLowerCase()).filter(w => w.length > 1);
+      store('fkAlias', alias); later();
+    }).catch(() => {});
+  }
+  function turnDown(t, value) { if (value >= 100) delete S.dial[t]; else { S.dial[t] = value; translate(t); } save(); homeSig = ''; place.clear(); later(); }
+  function rate(t, how) {                           // more, normal, less or block
+    delete S.boost[t];
+    if (how === 'more') { S.boost[t] = 1; delete S.dial[t]; translate(t); save(); homeSig = ''; dialSig = ''; place.clear(); later(); }
+    else { dialSig = ''; turnDown(t, how === 'less' ? 50 : how === 'block' ? 0 : 100); }
+  }
+  const vibeBox = el('div');
+  function mixWord(t) {
+    S.vibe = S.vibe.includes(t) ? S.vibe.filter(x => x !== t) : [...S.vibe, t];
+    save(); drawVibe();
+  }
+  function drawVibe() {
+    vibeBox.replaceChildren(el('b', { textContent: S.vibe.length ? 'Your word mix: ' : 'Tap + under videos to build a word mix.' }),
+      ...S.vibe.map(t => el('button', { textContent: t + ' ×', onclick: () => mixWord(t) })),
+      ...(S.vibe.length ? [el('button', { textContent: 'Search this vibe', onclick: vibeSearch })] : []));
+  }
+  async function vibeSearch() {                     // all the words together, then in pairs
+    const w = S.vibe, queries = [w.join(' '), ...w.flatMap((a, i) => w.slice(i + 1).map(b => a + ' ' + b))].slice(0, 6);
+    if (w.length === 1) queries.push(w[0] + ' explained');
+    const got = new Map();
+    for (const q of queries) {
+      say('Searching: ' + q);
+      try {
+        (await search(q, '')).map(rank).forEach((x, pos) => {
+          if (x.why || (S.hideDistract && matches(x.title, S.badWords).length)) return;
+          got.set(x.id, { ...x, score: 3 * w.filter(t => has(x.title, t)).length + Math.max(0, 10 - pos) / 5 });
+        });
+      } catch (e) { say('Problem: ' + e.message); }
+      await sleep(800);
+    }
+    if (got.size) { say(got.size + ' videos for your mix'); show('Word mix', [...got.values()].sort((a, b) => b.score - a.score)); }
+  }
+  function chips(card, topics, v) {                    // tap a word under a video to switch that topic off
+    let box = card.querySelector('.fk-chips');
+    const long = v?.id && v.secs > 300, sig = S.badges ? topics.slice(0, 3).join('|') + long : '';
+    if (box?.dataset.sig === sig) return;
+    box?.remove();
+    if (!sig) return;
+    const tap = (textContent, run) => el('button', { textContent, onclick: e => { e.preventDefault(); e.stopPropagation(); run(); } });
+    box = el('div', { className: 'fk-chips' }, ...topics.slice(0, 3).map(t => el('span', {},
+      tap('+ ' + t, () => { rate(t, 'more'); if (!S.vibe.includes(t)) mixWord(t); }), tap('⊘', () => rate(t, 'block')))),
+      ...(long ? [tap('▶ Parts', () => reel(v.id))] : []));
+    box.dataset.sig = sig;
+    card.append(box);
+  }
+  let dialSig = '';
+  function dialTopics(items) {
+    const count = {};
+    items.forEach(x => x.topics.forEach(t => count[t] = (count[t] || 0) + 1));
+    for (const [t, keep] of Object.entries(S.dial)) {
+      const hits = items.filter(x => has(x.text, t)).sort((a, b) => b.score - a.score);
+      count[t] = hits.length;
+      hits.slice(Math.round(keep / 100 * hits.length)).forEach(x => {
+        if (allowed.has(x.href) || x.card.style.display === 'none') return;
+        style(x.card, 'display', 'none'); passing--;
+        held.set(x.href, { title: x.title, why: 'topic "' + t + '" set to ' + keep + '%' });
+      });
+    }
+    const list = [...new Set([...Object.keys(S.dial), ...Object.keys(count).sort((a, b) => count[b] - count[a])])].slice(0, 250);
+    const sig = JSON.stringify([list.map(t => [t, count[t]]), S.dial, S.boost]);
+    if (sig === dialSig || dialBox.contains(document.activeElement)) return;
+    dialSig = sig;
+    dialBox.replaceChildren(...list.map(t => {
+      const sel = el('select', { onchange: () => { sel.blur(); rate(t, sel.value); } }, ...['more', 'normal', 'less', 'block'].map(value => el('option', { value, textContent: value })));
+      sel.value = S.boost[t] ? 'more' : S.dial[t] === 0 ? 'block' : S.dial[t] < 100 ? 'less' : 'normal';
+      return el('div', { className: 'fk-word' }, el('span', { textContent: t + ' (' + (count[t] || 0) + ')' }), el('button', { textContent: '+ mix', onclick: () => mixWord(t) }), sel);
+    }));
+  }
+
+  let timer = null;
+  const later = () => { if (timer) return; panel.firstChild.dataset.state = 'sorting…'; timer = setTimeout(() => { timer = null; apply(); }, 600); };
+
+  let heldSig = '';
+  const heldTitle = el('summary'), heldList = el('ul');
+  function drawHeld() {
+    { const t = 'Held back (' + held.size + ')'; if (heldTitle.textContent !== t) heldTitle.textContent = t; }
+    const sig = JSON.stringify([...held]);
+    if (sig === heldSig) return;
+    heldSig = sig;
+    heldList.replaceChildren(...[...held].map(([href, h]) => el('li', {},
+      el('a', { href, target: '_blank', textContent: h.title }), ' ' + h.why + ' ',
+      el('button', { textContent: 'Show in feed', onclick: () => { allowed.add(href); apply(); } }))));
+  }
+
+  const body = el('div', { className: 'fk-body' });
+  const set = () => { save(); place.clear(); later(); };
+  function slider(key, label, min, max, part) {
+    const out = el('output', { textContent: S[key] });
+    const input = el('input', { type: 'range', min, max, value: S[key], oninput: () => { S[key] = +input.value; out.textContent = input.value; set(); } });
+    const floor = el('input', { type: 'number', step: 0.5, placeholder: 'min', title: 'Lowest score allowed from this knob', value: S.mins[part] ?? '',
+      onchange: () => { S.mins = { ...S.mins, [part]: floor.value }; set(); } });
+    return el('div', { className: 'fk-knob' }, el('label', {}, label + ' ', out, input), floor);
+  }
+  function field(key, label, tag = 'input', type) {
+    const input = el(tag, { onchange: () => { S[key] = type === 'checkbox' ? input.checked : type === 'number' && input.value !== '' ? +input.value : input.value; set(); } });
+    if (type) input.type = type;
+    if (type === 'checkbox') input.checked = S[key]; else input.value = S[key];
+    return el('label', {}, label + ' ', input);
+  }
+  const status = el('p'), say = t => status.textContent = t;
+  const view = el('div', { id: 'fk-view', hidden: true });
+  let found = JSON.parse(sessionStorage.getItem('fkFound') || 'null');
+  function show(title, list) {
+    found = list ? { title, list } : null;
+    sessionStorage.setItem('fkFound', JSON.stringify(found));
+    view.hidden = true; homeSig = '';
+    if (location.pathname !== '/') location.href = '/'; else apply();
+  }
+  const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  async function parts(id) {                        // uses the chapters in the description
+    const html = (await (await fetch('/watch?v=' + id)).text()).replace(/\\x([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    const str = re => { const m = html.match(re); try { return m ? JSON.parse('"' + m[1] + '"') : ''; } catch { return ''; } };
+    const name = str(/"videoDetails":\{.*?"title":"((?:\\.|[^"\\])*)"/);
+    const total = +str(/"lengthSeconds":"(\d+)"/);
+    const ch = [...str(/"shortDescription":"((?:\\.|[^"\\])*)"/).matchAll(/^\W*((?:\d+:)?\d{1,2}:\d{2})\W+(.+)$/gm)]
+      .map(m => ({ at: m[1].split(':').reduce((a, n) => a * 60 + +n, 0), title: m[2] }));
+    if (ch.length < 2) for (let at = 0, n = 1; at < total; at += S.slice * 60, n++) ch[n - 1] = { at, title: 'Piece ' + n };
+    return ch.map((c, i) => {
+      const end = ch[i + 1]?.at || total;
+      return { id, at: c.at, end, title: c.title, sub: clock(end - c.at) + ' from ' + name, href: '/watch?v=' + id + '&t=' + c.at + 's' };
+    });
+  }
+  const stage = el('div', { id: 'fk-reel', hidden: true });
+  async function reel(id) {
+    stage.hidden = false; stage.replaceChildren('Cutting the video…');
+    const close = () => { stage.hidden = true; stage.replaceChildren(); };
+    let list = [], i = 0, from = null;
+    try { list = await parts(id); } catch {}
+    const paint = () => {
+      const x = list[i], step = d => { i = (i + d + list.length) % list.length; paint(); };
+      const pad = el('div', { className: 'fk-pad' }, el('b', { textContent: x.title }), el('small', { textContent: x.sub }), el('small', { textContent: 'Swipe here ' + (S.sideways ? 'sideways' : 'up or down') }));
+      pad.ontouchstart = e => from = e.touches[0];
+      pad.ontouchend = e => {
+        const d = S.sideways ? from.clientX - e.changedTouches[0].clientX : from.clientY - e.changedTouches[0].clientY;
+        if (Math.abs(d) > 40) step(Math.sign(d));
+      };
+      const frame = el('iframe', { src: 'https://www.youtube.com/embed/' + x.id + '?autoplay=1&playsinline=1&start=' + x.at + '&end=' + Math.ceil(x.end), allow: 'autoplay; fullscreen; encrypted-media', allowFullscreen: true });
+      stage.replaceChildren(el('div', {}, btn('× Close', close), ' ' + (i + 1) + ' / ' + list.length,
+        btn(S.sideways ? 'Swipe: sideways' : 'Swipe: up/down', () => { S.sideways = !S.sideways; save(); paint(); })),
+        frame, pad, el('div', {}, btn('‹ Previous', () => step(-1)), btn('Next ›', () => step(1)), el('a', { href: x.href, textContent: 'Open normally' })));
+    };
+    if (list.length) paint(); else stage.replaceChildren(btn('× Close', close), ' Could not cut this video.');
+  }
+  function showParts() {
+    const here = location.pathname === '/watch' && vid(location.href);
+    if (here) reel(here); else say('Tap ▶ Parts under a long video.');
+  }
+  addEventListener('timeupdate', e => {             // stop when the chosen part ends
+    const [id, end] = JSON.parse(sessionStorage.getItem('fkEnd') || '[]');
+    if (id && vid(location.href) === id && e.target.currentTime >= end) { sessionStorage.removeItem('fkEnd'); e.target.pause(); }
+  }, true);
+  let scroller = null;
+  function autoScroll() {
+    if (scroller) { clearInterval(scroller); scroller = null; return say('Stopped.'); }
+    let n = 0;
+    scroller = setInterval(() => {
+      const got = passing;
+      if (got >= S.goal || n >= S.scrolls) { clearInterval(scroller); scroller = null; scrollTo(0, 0); return say('Done: ' + got + ' matching videos.'); }
+      scrollTo(0, document.documentElement.scrollHeight);
+      say('Scroll ' + ++n + ' of ' + S.scrolls + ': ' + got + ' of ' + S.goal);
+    }, 2500);
+  }
+  const btn = (textContent, onclick) => el('button', { textContent, onclick });
+  const soon = (...names) => names.map(n => el('label', { className: 'fk-soon' }, el('input', { type: 'checkbox', disabled: true }), ' ' + n + ' (coming soon)'));
+  const section = (name, ...kids) => el('details', {}, el('summary', { textContent: name }), ...kids);
+  const picks = keys => keys.map(key => {
+    const sel = el('select', { onchange: () => { S.mix[key] = sel.value; set(); } },
+      ...[['0', 'normal'], ['4', 'more'], ['-4', 'less'], ['hide', 'hide']].map(([value, textContent]) => el('option', { value, textContent })));
+    sel.value = lvl(key);
+    return el('label', { className: 'fk-pick' }, key.split(':')[1], sel);
+  });
+  const region = el('select', { onchange: () => { S.region = region.value; save(); if (region.value) location.href = '/?gl=' + region.value + '&persist_gl=1'; } },
+    ...['', 'US', 'GB', 'DE', 'FR', 'ES', 'EG', 'SA', 'MA', 'DZ', 'IN', 'JP', 'KR', 'BR'].map(x => el('option', { value: x, textContent: x || 'unchanged' })));
+  region.value = S.region;
+  const names = type => { const dn = new Intl.DisplayNames(['en'], { type, fallback: 'none' }), az = [...'abcdefghijklmnopqrstuvwxyz'], out = {};
+    for (const a of az) for (const b of az) { const code = type === 'region' ? (a + b).toUpperCase() : a + b; try { const n = dn.of(code); if (n) out[n] ??= code; } catch {} }
+    return out; };
+  const LANG = names('language'), REG = names('region');
+  function adder(label, options, add) {             // a searchable list, like a translator's
+    const list = el('div', { className: 'fk-list' });
+    const draw = q => list.replaceChildren(...Object.keys(options).sort().filter(n => n.toLowerCase().includes(q)).map(n => btn(n, () => { add(n); box.open = false; })));
+    const box = section('+ ' + label, el('input', { placeholder: 'Search', oninput: e => draw(e.target.value.toLowerCase()) }), list);
+    draw('');
+    return box;
+  }
+  const langBox = el('div'), intBox = el('div'), regBox = el('div');
+  function shares(box, key) {
+    const total = Object.values(S[key]).reduce((a, b) => a + b, 0) || 1;
+    box.replaceChildren(...Object.entries(S[key]).map(([name, value]) => {
+      const input = el('input', { type: 'range', min: 0, max: 100, value, onchange: () => { S[key][name] = +input.value; set(); shares(box, key); } });
+      return el('div', {}, name + ': ' + (key === 'ints' ? 'up to ' + value + '% of YouTube feed, ' + Math.round(100 * value / total) + '% of library' : Math.round(100 * value / total) + '%'), btn('×', () => { delete S[key][name]; set(); shares(box, key); }), input);
+    }));
+  }
+  function drawPickers() {
+    shares(langBox, 'langs'); shares(intBox, 'ints');
+    regBox.replaceChildren(...S.regions.map(n => el('div', { className: 'fk-pick' }, n,
+      btn('Use for home', () => { location.href = '/?gl=' + REG[n] + '&persist_gl=1'; }),
+      btn('×', () => { S.regions = S.regions.filter(x => x !== n); save(); drawPickers(); }))));
+  }
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function search(q, gl, end = 'search', body) {
+    const res = await fetch(location.origin + '/youtubei/v1/' + end + '?prettyPrint=false', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...(body || { query: q }), context: { client: { clientName: 'WEB', clientVersion: '2.20261201.00.00', hl: 'en', ...(gl && { gl }) } } }) });
+    if (!res.ok) throw new Error('YouTube search answered ' + res.status);
+    const out = [];
+    (function walk(o) {
+      if (!o || typeof o !== 'object') return;
+      const r = o.videoRenderer || o.compactVideoRenderer || o.videoWithContextRenderer, l = o.lockupViewModel;
+      if (r?.videoId) out.push({ id: r.videoId, title: (r.title || r.headline)?.runs?.[0]?.text || r.title?.simpleText || '', by: r.ownerText?.runs?.[0]?.text || '', len: r.lengthText?.simpleText || '', views: r.viewCountText?.simpleText || '', when: r.publishedTimeText?.simpleText || '' });
+      else if (l?.contentId?.length === 11) {
+        const t = JSON.stringify(l);
+        out.push({ id: l.contentId, title: l.metadata?.lockupMetadataViewModel?.title?.content || '', by: '', len: t.match(/"text":"((?:\d+:)?\d+:\d\d)"/)?.[1] || '', views: t.match(/[\d.,]+[KMB]? views/)?.[0] || '' });
+      } else Object.values(o).forEach(walk);
+    })(await res.json());
+    return out;
+  }
+  function rank(r) {                                // your knobs, but the topic you picked is never hidden
+    const keep = S, len = r.len;
+    S = { ...S, q: '', mins: {}, minTotal: '', hideDistract: false, mix: Object.fromEntries(Object.entries(S.mix).filter(([k]) => k.startsWith('lang:'))) };
+    const views = parseFloat(r.views.replace(/,/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[r.views.match(/[KMB]/)?.[0]] || 1) || null;
+    const v = enrich({ href: '/watch?v=' + r.id, title: r.title, text: [r.title, r.by, len].join('\n'), views, age: (m => m ? +m[1] * { second: 0, minute: 0, hour: .04, day: 1, week: 7, month: 30, year: 365 }[m[2]] : null)((r.when || '').match(/(\d+) (\w+?)s? ago/)), short: false,
+      secs: len ? len.split(':').reduce((a, n) => a * 60 + +n, 0) : null });
+    const j = judge(v);
+    S = keep;
+    return { id: r.id, secs: v.secs, views, age: v.age, href: v.href, title: r.title, sub: [r.by, len, r.views].filter(Boolean).join(', '), why: j.why || (v.secs !== null && v.secs <= 60 ? 'short' : null), score: j.score + Math.log10((views || 0) + 1) / 2 };
+  }
+  const wiki = params => new Promise((ok, fail) => GM_xmlhttpRequest({ url: 'https://en.wikipedia.org/w/api.php?format=json&action=query&' + params,
+    onload: r => { try { ok(JSON.parse(r.responseText).query); } catch (e) { fail(e); } }, onerror: fail }));
+  const pool = getJSON('fkPool');                   // the private library, filled by searching
+  let building = false;
+  async function build() {
+    if (building) { building = false; return; }
+    const topics = Object.keys(S.ints).filter(t => S.ints[t]);
+    if (!topics.length) return say('Add interests from the map first.');
+    const langs = Object.keys(S.langs).filter(l => S.langs[l]); if (!langs.length) langs.push('English');
+    building = true; let n = 0, missed = [];
+    for (const topic of topics) for (const lang of langs) {
+      if (!building || n >= 30) break;
+      try {
+        let words = [topic, topic + ' explained', topic + ' lecture'];
+        if (lang !== 'English') {                   // Wikipedia supplies the topic's name in that language
+          const pages = (await wiki('prop=langlinks&lllang=' + LANG[lang] + '&titles=' + encodeURIComponent(topic) + '|' + encodeURIComponent('Category:' + topic))).pages;
+          const name = Object.values(pages).map(x => x.langlinks?.[0]['*']).find(Boolean);
+          if (!name) { missed.push(topic + ' in ' + lang); continue; }
+          words = [name.replace(/^[^:]+:/, '')];
+        }
+        for (const q of words) {
+          if (!building || n >= 30) break;
+          const gl = S.regions.length ? REG[S.regions[n % S.regions.length]] : '';
+          (await search(q, gl)).forEach(r => {
+            const x = rank(r);
+            const known = lang === 'English' || lang in SCRIPTS || lang in WORDS;
+            if (!x.why) pool[x.id] = { ...x, topic, lang: known ? language(x.title) : lang };
+          });
+          say('Search ' + ++n + ': ' + Object.keys(pool).length + ' videos in library');
+          await sleep(1000);
+        }
+      } catch (e) { say('Problem: ' + e.message); building = false; }
+    }
+    Object.keys(pool).slice(0, -1500).forEach(k => delete pool[k]);
+    store('fkPool', pool); later();
+    if (building) say('Library ready: ' + Object.keys(pool).length + ' videos.' + (missed.length ? ' No translation for ' + missed.join(', ') : ''));
+    building = false;
+  }
+  function mixList() {
+    const langs = Object.keys(S.langs).length ? S.langs : { English: 100 };
+    const sum = o => Object.values(o).reduce((a, b) => a + b, 0) || 1, picked = new Map();
+    for (const [t, tp] of Object.entries(S.ints)) for (const [l, lp] of Object.entries(langs))
+      Object.values(pool).filter(x => x.topic === t && x.lang === l).sort((a, b) => b.score - a.score)
+        .slice(0, Math.round(S.count * tp / sum(S.ints) * lp / sum(langs))).forEach((x, i) => picked.set(x.id, { ...x, turn: i }));
+    return [...picked.values()].sort((a, b) => a.turn - b.turn);
+  }
+  function libraryList() {                          // interest mix first; otherwise everything saved
+    let list = [...mixList(), ...Object.values(pool).filter(x => x.source && !S.off[x.source])];
+    if (!list.length) list = Object.values(pool).sort((a, b) => b.score - a.score);
+    if (!list.length) list = Object.entries(lib).map(([id, v]) => ({ id, ...v, j: judge(v) })).filter(x => !x.j.why)
+      .sort((a, b) => b.j.score - a.j.score).map(x => ({ ...x, sub: x.secs ? clock(x.secs) : '' }));
+    if (S.q) list = list.filter(x => matchQuery({ title: x.title, text: x.title + ' ' + (x.sub || ''), tags: '', cat: x.cat || '', type: 'video', secs: x.secs ?? null, views: x.views ?? null, age: null }, S.q));
+    if (S.hideDistract) list = list.filter(x => !matches(x.title + ' ' + (x.sub || ''), S.badWords).length || (S.rescue && matches(x.title, S.learnWords).length));
+    list = list.filter(x => !S.off[x.source]);
+    if (S.pieOn) list.sort((a, b) => (S.pie[intent(b)] ?? 25) - (S.pie[intent(a)] ?? 25));
+    list = list.filter(x => !Object.keys(S.dial).some(t => S.dial[t] === 0 && has(x.title + ' ' + (x.sub || ''), t)));
+    return list.slice(0, S.count);
+  }
+  const INTENTS = { 'Directed learning': '#3b6fe0', 'Curiosity (اطلاع)': '#2fa36b', 'Entertainment': '#e0873b', 'Music': '#a45bd6' };
+  function intent(v) {
+    const t = v.title || '';
+    if (v.cat === 'music') return 'Music';
+    if (v.cat === 'education' || /tutorial|lecture|course|lesson|how to|explained|شرح|درس|cours\b|ders/i.test(t)) return 'Directed learning';
+    if (/documentary|history|science|why |facts|news|وثائقي|تاريخ|علم/i.test(t) || v.cat === 'tech' || v.cat === 'news') return 'Curiosity (اطلاع)';
+    return 'Entertainment';
+  }
+  const addToPool = (rows, source) => {
+    rows.forEach(r => { pool[r.id] = { ...r, topic: source, source, lang: language(r.title) }; });
+    store('fkPool', pool); homeSig = ''; later();
+  };
+  async function plug(link) {                       // a channel, a playlist, or a video's "up next"
+    try {
+      const list = link.match(/[?&]list=([\w-]+)/)?.[1], video = !list && vid(link);
+      if (video) {
+        const rows = (await search('', '', 'next', { videoId: video })).map(rank);
+        addToPool(rows, 'Up next of ' + video); return say(rows.length + ' up-next videos added.');
+      }
+      let id = list || link.match(/UC[\w-]{22}/)?.[0];
+      if (!id) id = (await (await fetch('/' + (link.match(/@[^/?\s]+/)?.[0] || link))).text()).match(/(?:channel_id=|"externalId":")(UC[\w-]{22})/)?.[1];
+      const xml = await (await fetch('/feeds/videos.xml?' + (list ? 'playlist_id=' : 'channel_id=') + id)).text();
+      const un = t => t.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+      const name = un(xml.match(/<title>(.*?)<\/title>/)[1]);
+      const rows = [...xml.matchAll(/<entry>[\s\S]*?<yt:videoId>(.*?)<\/yt:videoId>[\s\S]*?<title>(.*?)<\/title>/g)].map((m, i) => ({ id: m[1], href: '/watch?v=' + m[1], title: un(m[2]), sub: name, score: 2 - i / 20 }));
+      addToPool(rows, name); say(rows.length + ' videos from ' + name);
+    } catch { say('Could not read that link.'); }
+  }
+  function openLibrary() {
+    const sources = [...new Set(Object.values(pool).map(x => x.source).filter(Boolean))];
+    const tick = (name, on, change) => { const c = el('input', { type: 'checkbox', checked: on, onchange: () => { change(c.checked); save(); homeSig = ''; later(); } }); return el('label', {}, c, ' ' + name); };
+    const link = el('input', { placeholder: 'Paste a channel, playlist or video link', onchange: async () => { await plug(link.value.trim()); openLibrary(); } });
+    const file = el('input', { type: 'file', accept: '.csv', onchange: async () => {
+      const ids = (await file.files[0].text()).match(/UC[\w-]{22}/g) || [];
+      for (const id of [...new Set(ids)].slice(0, 30)) { await plug(id); await sleep(800); }
+      openLibrary();
+    } });
+    const pie = el('div', { className: 'fk-pie' }), legend = el('div');
+    const paint = () => {
+      const total = Object.keys(INTENTS).reduce((a, k) => a + (S.pie[k] ?? 25), 0) || 1;
+      let at = 0;
+      pie.style.background = 'conic-gradient(' + Object.entries(INTENTS).map(([k, c]) => c + ' ' + at + '% ' + (at += 100 * (S.pie[k] ?? 25) / total) + '%').join() + ')';
+    };
+    legend.append(...Object.entries(INTENTS).map(([k, color]) => {
+      const r = el('input', { type: 'range', min: 0, max: 100, value: S.pie[k] ?? 25, oninput: () => { S.pie[k] = +r.value; paint(); }, onchange: () => { S.pieOn = true; save(); homeSig = ''; place.clear(); later(); } });
+      const name = el('b', { textContent: k }); name.style.borderLeft = '12px solid ' + color; name.style.paddingLeft = '6px';
+      return el('label', {}, name, r);
+    }));
+    paint();
+    view.hidden = false;
+    view.replaceChildren(btn('Close', () => view.hidden = true), el('h2', { textContent: 'Library' }), status,
+      el('b', { textContent: 'Plug in a source' }), link, el('label', {}, 'Or your Takeout subscriptions.csv ', file),
+      ...sources.map(n => tick(n, !S.off[n], on => { S.off[n] = !on; })),
+      el('h2', { textContent: 'Interests' }), ...Object.keys(S.ints).map(t => tick(t, S.ints[t] > 0, on => { S.ints[t] = on ? 50 : 0; })),
+      el('h2', { textContent: 'What the feed is for' }), pie, legend,
+      tick('Apply this pie to my feed', !!S.pieOn, on => { S.pieOn = on; place.clear(); }));
+  }
+  const DIALS = {                                   // each video's coordinate, 0 to 1
+    'Length': v => v.secs == null ? null : Math.min(1, v.secs / 3600),
+    'Age': v => v.age == null ? null : Math.min(1, v.age / 1825),
+    'Views': v => v.views == null ? null : Math.min(1, Math.log10(v.views + 1) / 7),
+    'Calm to clickbait': v => Math.min(1, ((v.title.match(/[!?]|\b\p{Lu}{4,}\b/gu) || []).length) / 4),
+    'Fun to study': v => ({ 'Directed learning': 1, 'Curiosity (اطلاع)': .66, 'Music': .33, 'Entertainment': 0 })[intent(v)] };
+  function openDials() {
+    const all = Object.entries({ ...lib, ...pool }).map(([id, v]) => ({ ...v, id }));
+    const aim = {}, slot = el('div', { className: 'fk-grid fk-one' });
+    let ranked = [], at = 0;
+    const draw = () => slot.replaceChildren(ranked.length ? card({ ...ranked[at % ranked.length], score: null }) : el('p', { textContent: 'Your library is empty.' }));
+    const find = () => {
+      const far = v => Object.entries(aim).reduce((a, [k, t]) => { const x = DIALS[k](v); return a + (x == null ? .5 : Math.abs(x - t)); }, 0) - .6 * S.vibe.filter(w => has(v.title, w)).length;
+      ranked = all.sort((a, b) => far(a) - far(b)); at = 0; draw();
+    };
+    view.hidden = false;
+    view.replaceChildren(btn('Close', () => view.hidden = true), el('h2', { textContent: 'One video (' + all.length + ' to choose from)' }),
+      ...Object.keys(DIALS).map(k => { const r = el('input', { type: 'range', min: 0, max: 100, value: 50, oninput: () => { aim[k] = r.value / 100; find(); } }); return el('label', {}, k, r); }),
+      el('p', { textContent: S.vibe.length ? 'Word mix:' : '' }),
+      ...S.vibe.map(t => btn(t + ' ×', () => { mixWord(t); openDials(); })),
+      btn('Next closest', () => { at++; draw(); }), slot);
+    find();
+  }
+
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  let rolling = false;
+  async function randomFeed() {                     // several unrelated searches, blended together
+    if (rolling) return;
+    rolling = true;
+    const subsOf = async c => (await wiki('list=categorymembers&cmlimit=200&cmtype=subcat&cmtitle=' + encodeURIComponent('Category:' + c))).categorymembers.map(x => x.title.replace('Category:', '')).filter(x => !junk.test(x));
+    const langs = Object.keys(S.langs).filter(l => S.langs[l]), got = new Map(), used = [];
+    say('Rolling the dice…');
+    try {
+      for (const area of shuffle(await subsOf('Main topic classifications')).slice(0, 8)) {
+        try {
+          let topic = shuffle(await subsOf(area))[0] || area;
+          const lang = langs[used.length % (langs.length || 1)];
+          if (lang && lang !== 'English') {
+            const pages = (await wiki('prop=langlinks&lllang=' + LANG[lang] + '&titles=' + encodeURIComponent('Category:' + topic))).pages;
+            topic = Object.values(pages)[0].langlinks?.[0]['*'].replace(/^[^:]+:/, '') || topic;
+          }
+          used.push(topic);
+          say('Random search ' + used.length + ' of 8: ' + topic);
+          const hits = (await search(topic, S.regions.length ? REG[shuffle([...S.regions])[0]] : '')).map(rank)
+            .filter(x => !x.why && !(S.hideDistract && matches(x.title, S.badWords).length));
+          shuffle(hits.slice(0, 15)).slice(0, 6).forEach(x => got.set(x.id, x));
+          await sleep(800);
+        } catch {}
+      }
+      if (got.size) { say('Random mix: ' + used.join(', ')); show('Random mix', shuffle([...got.values()])); }
+      else say('No random videos came back. Try again.');
+    } catch { say('Could not reach Wikipedia.'); }
+    rolling = false;
+  }
+
+  const home = el('div', { id: 'fk-home', className: 'fk-gridded' });
+  let homeSig = '', mine = [];
+  function card(x) {
+    return el('a', { className: 'fk-card', href: x.href, onclick: () => x.end && sessionStorage.setItem('fkEnd', JSON.stringify([x.id, x.end])) },
+      el('img', { src: 'https://i.ytimg.com/vi/' + x.id + '/mqdefault.jpg', alt: '', loading: 'lazy' }), el('b', { textContent: x.title }),
+      el('small', { textContent: x.sub || '' }), ...(S.badges && x.score != null ? [el('span', { className: 'fk-badge', textContent: 'Score ' + x.score.toFixed(1) })] : []));
+  }
+  function drawHome() {
+    const root = document.documentElement, onHome = location.pathname === '/';
+    root.style.setProperty('--fk-cols', S.view === 'normal' ? 'minmax(0,1fr)' : S.cols ? 'repeat(' + S.cols + ',minmax(0,1fr))' : 'repeat(auto-fill,minmax(min(240px,30%),1fr))');
+    root.style.setProperty('--fk-gap', S.gap + 'px'); root.style.setProperty('--fk-lines', S.lines);
+    root.classList.toggle('fk-nothumbs', !S.thumbs);
+    const share = found ? 100 : S.share;
+    const yt = [...document.querySelectorAll(CARD)].filter(c => !c.parentElement.closest(CARD + ',' + SHELF));
+    const host = yt[0]?.parentElement || home;
+    if (onHome && !yt.length && share && !home.isConnected) (document.querySelector('ytd-page-manager, ytm-browse') || document.body).prepend(home);
+    if (yt.length || !share) home.remove();
+    const n = yt.filter(c => c.style.display !== 'none').length;
+    const want = !onHome || !share ? 0 : share >= 100 || !n ? S.count : Math.min(S.count, Math.round(n * share / (100 - share)));
+    const list = want ? (found ? found.list : libraryList()).slice(0, want) : [];
+    const sig = list.map(x => x.id + x.href).join() + S.badges;
+    if (sig !== homeSig || mine.some(c => c.parentElement !== host)) {
+      mine.forEach(c => c.remove()); mine = list.map(card); host.append(...mine); homeSig = sig;
+    }
+    mine.forEach((c, k) => style(c, 'order', String(share >= 100 ? k : Math.round((k + 0.5) * Math.max(n, 1) / mine.length * 1000))));
+    if (yt[0]) host.classList.toggle('fk-only', onHome && share >= 100 && mine.length > 0);
+  }
+  const PLAIN = /^(?!-|\w+:|OR$)[^*]+$/;
+  async function smartSearch(text) {                // map terms, parents and children, many searches, then your commands
+    const toks = text.match(/-?(?:\w+:)?(?:"[^"]*"|\S+)/g) || [];
+    const topic = toks.filter(t => PLAIN.test(t)).join(' ').replace(/"/g, '');
+    S.q = toks.filter(t => !PLAIN.test(t) || (t === 'OR' && !topic)).join(' '); save(); homeSig = '';
+    if (!topic) return show();
+    say('Looking up the map…');
+    let name = topic, kids = [], parents = [];
+    try {
+      name = (await wiki('list=search&srlimit=1&srsearch=' + encodeURIComponent(topic))).search[0]?.title || topic;
+      kids = (await wiki('list=categorymembers&cmlimit=40&cmtype=subcat|page&cmtitle=' + encodeURIComponent('Category:' + name))).categorymembers.map(x => x.title.replace('Category:', '')).filter(x => x !== name && !junk.test(x));
+      parents = Object.values((await wiki('prop=categories&clshow=!hidden&cllimit=20&titles=' + encodeURIComponent(name))).pages)[0].categories?.map(x => x.title.replace('Category:', '')).filter(x => x !== name && !junk.test(x)) || [];
+    } catch { say('Map unavailable, searching your words only.'); }
+    const queries = [...new Set([topic, name, topic + ' explained', topic + ' tutorial', ...kids.slice(0, 4), ...parents.slice(0, 2).map(x => x + ' ' + topic)])];
+    const got = new Map();
+    for (const [i, q] of queries.entries()) {
+      say('Search ' + (i + 1) + ' of ' + queries.length + ': ' + q);
+      try {
+        (await search(q, S.regions.length ? REG[S.regions[i % S.regions.length]] : '')).forEach((r, pos) => {
+          const x = rank(r);
+          if (x.why) return;
+          x.score += Math.max(0, 10 - pos) / 5 + (i < 3 ? 1 : 0);
+          if (!got.has(x.id) || got.get(x.id).score < x.score) got.set(x.id, x);
+          pool[x.id] = { ...x, topic: name, lang: language(x.title) };
+        });
+      } catch (e) { say('Problem: ' + e.message); }
+      await sleep(800);
+    }
+    Object.keys(pool).slice(0, -1500).forEach(k => delete pool[k]); store('fkPool', pool);
+    const list = [...got.values()].filter(x => !S.q || matchQuery({ ...x, text: x.title + ' ' + x.sub, tags: '', cat: '', type: 'video' }, S.q)).sort((a, b) => b.score - a.score);
+    if (!list.length) return say('No videos matched. Try fewer commands.');
+    say(list.length + ' videos for ' + name);
+    show(name, list);
+  }
+
+  const trail = ['Main topic classifications'];
+  const junk = /wikipedia|articles|stubs|templates|\bby\b|lists? of|categor|portals|^outline/i;
+  const add = t => { S.ints[t] ??= 50; save(); drawPickers(); };
+  async function drawMap(page = 0) {
+    const here = trail.at(-1);
+    view.hidden = false; view.replaceChildren('Loading map…');
+    const close = btn('Close map', () => view.hidden = true);
+    try {
+      const m = (await wiki('list=categorymembers&cmlimit=500&cmtype=subcat|page&cmtitle=' + encodeURIComponent('Category:' + here))).categorymembers;
+      const all = m.map(x => ({ name: x.title.replace('Category:', ''), sub: x.ns === 14, ns: x.ns }))
+        .filter(x => (x.ns === 0 || x.ns === 14) && !junk.test(x.name) && x.name !== here).sort((a, b) => b.sub - a.sub);
+      const some = all.slice(page * 12, page * 12 + 12);
+      const spot = i => { const a = 2 * Math.PI * i / some.length - Math.PI / 2; return [50 + 39 * Math.cos(a), 50 + 42 * Math.sin(a)]; };
+      const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 100 100'); svg.setAttribute('preserveAspectRatio', 'none');
+      const nodes = some.map((x, i) => {
+        const [left, top] = spot(i), line = document.createElementNS(ns, 'line');
+        Object.entries({ x1: 50, y1: 50, x2: left, y2: top }).forEach(([k, val]) => line.setAttribute(k, val));
+        svg.append(line);
+        const plus = btn(S.ints[x.name] !== undefined ? '✓' : '+', () => { add(x.name); plus.textContent = '✓'; });
+        return el('div', { className: 'fk-node', style: 'left:' + left + '%;top:' + top + '%' },
+          btn(x.name, () => { if (x.sub) { trail.push(x.name); drawMap(); } else { add(x.name); plus.textContent = '✓'; } }), plus);
+      });
+      view.replaceChildren(close, ...trail.map((t, i) => btn((i ? t : 'All topics') + ' ›', () => { trail.length = i + 1; drawMap(); })),
+        ...(all.length > 12 ? [btn('More topics (' + all.length + ')', () => drawMap((page + 1) * 12 < all.length ? page + 1 : 0))] : []),
+        el('div', { className: 'fk-map' }, svg, ...nodes, el('div', { className: 'fk-node fk-center', style: 'left:50%;top:50%' },
+          btn(trail.length > 1 ? here + ' +' : 'All topics', () => trail.length > 1 && add(here)))));
+    } catch { view.replaceChildren(close, ' Could not reach Wikipedia.'); }
+  }
+
+  function download(name, text) {
+    const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: name });
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  const statBox = el('div');
+  function drawStats() {
+    const all = Object.values(stats), mark = +localStorage.getItem('fkMark') || 0;
+    const now = mark ? all.filter(x => x.last >= mark) : all, before = mark ? all.filter(x => x.t < mark || !x.t) : [];
+    const share = (set, get) => {
+      const n = {};
+      set.forEach(x => [].concat(get(x) ?? []).forEach(k => n[k || 'none'] = (n[k || 'none'] || 0) + 1));
+      return Object.fromEntries(Object.entries(n).map(([k, c]) => [k, 100 * c / set.length]));
+    };
+    const bars = (title, get, max = 8) => {
+      const a = share(now, get), b = share(before, get);
+      return el('div', {}, el('h4', { textContent: title }), ...Object.entries(a).sort((x, y) => y[1] - x[1]).slice(0, max).map(([k, v]) => {
+        const d = Math.round(v - (b[k] || 0)), fill = el('i'), bar = el('div', { className: 'fk-bar' }, fill);
+        fill.style.width = v + '%';
+        return el('div', {}, el('span', { textContent: k + '  ' + Math.round(v) + '%' + (before.length && d ? (d > 0 ? '  ▲' : '  ▼') + Math.abs(d) : '') }), bar);
+      }));
+    };
+    const donut = (title, get) => {
+      const colors = ['#3b6fe0', '#2fa36b', '#e0873b', '#a45bd6', '#d9534f', '#888'];
+      const rows = Object.entries(share(now, get)).sort((x, y) => y[1] - x[1]).slice(0, 6);
+      let at = 0;
+      const ring = el('div', { className: 'fk-donut' });
+      ring.style.background = 'conic-gradient(' + rows.map(([, v], i) => colors[i] + ' ' + at + '% ' + (at += v) + '%').join() + ', #555 0)';
+      return el('div', {}, el('h4', { textContent: title }), el('div', { className: 'fk-chart' }, ring, el('div', {}, ...rows.map(([k, v], i) => {
+        const row = el('div', { textContent: '● ' + k + ' ' + Math.round(v) + '%' }); row.style.color = colors[i]; return row;
+      }))));
+    };
+    const tile = (n, label) => el('div', {}, el('b', { textContent: n }), el('small', { textContent: label }));
+    statBox.replaceChildren(
+      el('div', { className: 'fk-tiles' }, tile(now.length, 'items offered'), tile(now.filter(x => x.hidden).length, 'you blocked'), tile(Object.keys(share(now, x => x.topics)).length, 'topic words')),
+      btn(mark ? 'Remove comparison' : 'Mark now, compare later', () => { if (mark) localStorage.removeItem('fkMark'); else localStorage.setItem('fkMark', Date.now()); drawStats(); }),
+      el('p', { textContent: !all.length ? 'No data yet. Scroll your home page.' : mark && !now.length ? 'Marked. Reload the page and scroll to see the comparison.' : mark ? 'Showing offers since your mark. ▲▼ = change in percentage points.' : '' }),
+      ...(!now.length ? [] : [donut('What the feed is for', x => x.kind), bars('Top topics', x => x.topics, 12), donut('Types', x => x.type), bars('Languages', x => x.language), bars('Your interests', x => x.interest)]));
+  }
+  const csv = () => ['id,first_offered,topics,interest,title,type,category,language,seconds,times_offered', ...Object.entries(stats).map(([id, x]) =>
+    [id, x.date, (x.topics || []).join(' '), x.interest || 'none', x.title, x.type, x.category, x.language, x.seconds, x.times].map(c => '"' + String(c).replace(/^[=+@-]/, "'$&").replace(/"/g, '""') + '"').join(','))].join('\n');
+
+  const recipe = el('select', { onchange: () => { if (recipe.value) { S = { ...S, ...S.recipes[recipe.value] }; save(); location.reload(); } } },
+    el('option', { value: '', textContent: 'Load a saved feed' }), ...Object.keys(S.recipes).map(n => el('option', { textContent: n })));
+  const rname = el('input', { placeholder: 'Feed name' });
+  const saveFeed = () => {
+    if (!rname.value) return say('Type a feed name first.');
+    const { recipes, apiKey, ...knobs } = S;
+    S.recipes[rname.value] = structuredClone(knobs); save(); recipe.append(el('option', { textContent: rname.value })); say('Saved.');
+  };
+  body.append(status,
+    section('Search', field('q', 'Filter (e.g. t*e len:8-20 -news)'),
+      ...soon('Vague-problem search with AI', 'Search watched or new', 'Export results or send to AI')),
+    section('Ranking knobs',
+      slider('learn', 'Learning words', 0, 10, 'learning'), slider('distract', 'Push down distractions', 0, 10, 'distraction'),
+      slider('fresh', 'Older / newer', -5, 5, 'age'), slider('popular', 'Niche / popular', -5, 5, 'views'),
+      slider('length', 'Shorter / longer', -5, 5, 'length'), slider('surprise', 'Surprise me', 0, 10, 'surprise'),
+      btn('Reshuffle surprise', () => { dice.clear(); place.clear(); apply(); }),
+      field('minTotal', 'Lowest total score (empty = off)', 'input', 'number'),
+      ...soon('"It helped me" rating', 'Quiz me later (Anki)', 'My goals list', 'New to you')),
+    section('Content types', ...picks(TYPES.map(t => 'type:' + t)), ...soon('Movies', 'Surveys')),
+    section('Interests', btn('Open topic map', () => drawMap()), intBox,
+      btn('Build library / stop', build)),
+    section('Language (of the videos)', langBox, adder('Add language', LANG, n => { S.langs[n] ??= 50; set(); drawPickers(); })),
+    section('Region (country YouTube ranks for)', regBox,
+      adder('Add region', REG, n => { if (!S.regions.includes(n)) S.regions.push(n); save(); drawPickers(); })),
+    section('Stats', btn('Refresh', drawStats), btn('Export CSV', () => download('feed-stats.csv', csv())),
+      btn('Export JSON', () => download('feed-stats.json', JSON.stringify(stats, null, 2))),
+      btn('Clear stats', () => { Object.keys(stats).forEach(k => delete stats[k]); store('fkStats2', stats); localStorage.removeItem('fkMark'); drawStats(); }), statBox),
+    section('Filters', field('min', 'Minimum minutes', 'input', 'number'), field('max', 'Maximum minutes', 'input', 'number'),
+      field('hideDistract', 'Block distraction words', 'input', 'checkbox'), field('rescue', 'Except when a learning word also matches', 'input', 'checkbox'), field('learnWords', 'Learning words', 'textarea'),
+      field('badWords', 'Distraction words', 'textarea'), el('details', {}, heldTitle, heldList)),
+    section('Feed actions', field('goal', 'Videos wanted', 'input', 'number'), field('scrolls', 'Most scrolls', 'input', 'number'),
+      btn('Auto-scroll / stop', autoScroll), btn('Show parts', showParts),
+      el('label', {}, recipe), rname, btn('Save this feed', saveFeed),
+      ...soon('Parts from transcripts', 'Imitate a target feed', 'Test scorecard')),
+    section('Settings', field('badges', 'Show why each video ranks', 'input', 'checkbox'), field('apiKey', 'YouTube API key (optional)', 'input', 'password'),
+      btn('Reset knobs', () => { S = { ...structuredClone(DEF), mix: {}, mins: {}, recipes: S.recipes, apiKey: S.apiKey }; save(); location.reload(); }),
+      ...soon('AI model key (optional)', 'Android app or NewPipe version')));
+  const panel = el('details', { id: 'fk' }, el('summary', { textContent: 'Feed knobs' }), body);
+  // Forget what this browser has told YouTube. Knobs, library and stats are kept.
+  async function freshStart() {
+    if (document.querySelector('#avatar-btn, ytm-topbar-menu-button-renderer img'))
+      return say('You are signed in. Use this only in your signed-out test browser.');
+    const names = new Set(document.cookie.split('; ').map(c => c.split('=')[0]).filter(Boolean));
+    if (typeof GM_cookie !== 'undefined') {
+      const list = await new Promise(ok => { GM_cookie.list({ url: location.origin }, c => ok(c || [])); setTimeout(() => ok([]), 3000); });
+      for (const c of list) await new Promise(ok => { GM_cookie.delete({ url: location.origin, name: c.name }, ok); setTimeout(ok, 1000); });
+    }
+    const host = location.hostname;
+    for (const name of names) for (const domain of ['', '; domain=' + host, '; domain=.youtube.com'])
+      document.cookie = name + '=; max-age=0; path=/' + domain;
+    Object.keys(localStorage).filter(k => !/^(fk|feedKnobs)/.test(k)).forEach(k => localStorage.removeItem(k));
+    sessionStorage.clear();
+    (await indexedDB.databases?.() || []).forEach(d => indexedDB.deleteDatabase(d.name));
+    location.href = '/';
+  }
+  let armed = false;
+  const fresh = btn('Start YouTube feed fresh', () => {
+    if (armed) return freshStart();
+    armed = true; fresh.textContent = 'Click again to clear YouTube data';
+    setTimeout(() => { armed = false; fresh.textContent = 'Start YouTube feed fresh'; }, 5000);
+  });
+
+  const choice = (key, label, options) => {
+    const sel = el('select', { onchange: () => { S[key] = +sel.value; homeSig = ''; set(); } }, ...options.map(([value, textContent]) => el('option', { value, textContent })));
+    sel.value = S[key];
+    return el('label', { className: 'fk-pick' }, label, sel);
+  };
+  const thumbs = field('thumbs', 'Show thumbnails', 'input', 'checkbox');
+  const look = section('Layout', choice('cols', 'Columns', [[0, 'Auto'], [2, '2'], [3, '3'], [4, '4'], [5, '5'], [6, '6']]),
+    choice('gap', 'Spacing', [[4, 'Compact'], [12, 'Comfortable'], [24, 'Roomy']]), choice('lines', 'Title lines', [[1, '1'], [2, '2'], [4, '4']]),
+    choice('count', 'Library videos shown', [[24, '24'], [48, '48'], [96, '96']]), thumbs);
+  const source = el('div', { className: 'fk-seg' }), views = el('div', { className: 'fk-seg' });
+  const seg = (box, key, options) => box.replaceChildren(...options.map(([value, text]) => {
+    const b = btn(text, () => { S[key] = value; homeSig = ''; save(); drawSource(); apply(); });
+    b.setAttribute('aria-pressed', S[key] === value);
+    return b;
+  }));
+  const drawSource = () => { seg(views, 'view', [['normal', 'Normal view'], ['grid', 'Grid view']]); seg(source, 'source', [['yt', 'YouTube'], ['both', 'Both'], ['lib', 'My library']]); };
+  drawSource();
+  const byName = Object.fromEntries([...body.querySelectorAll(':scope > details')].map(d => [d.querySelector('summary').textContent, d]));
+  byName.Layout = look;
+  byName.Categories = section('Categories', ...picks(Object.keys(CATS).map(c => 'cat:' + c)));
+  byName.Settings.append(fresh);
+  const part = n => byName[n];
+  const item = text => [...body.querySelectorAll('button, label')].find(x => x.textContent.trim().startsWith(text));
+  const box = el('input', { type: 'text', placeholder: 'e.g. black holes len:8-30 -news', onchange: () => smartSearch(box.value) });
+  item('Filter (e.g.')?.replaceWith(box);
+  box.after(btn('Search', () => smartSearch(box.value)), btn('Clear search', () => { box.value = ''; S.q = ''; save(); show(); }), btn('Random feed', randomFeed));
+  ['My library', 'Show my mix'].forEach(t => [...body.querySelectorAll('button')].filter(b => b.textContent === t).forEach(b => b.remove()));
+  part('Search').open = true;
+  const share = el('input', { type: 'range', min: 0, max: 100, value: S.share, oninput: () => { S.share = +share.value; out.textContent = share.value + '%'; homeSig = ''; set(); } });
+  const out = el('output', { textContent: S.share + '%' });
+  const group = (name, ...kids) => el('details', { className: 'fk-group' }, el('summary', { textContent: name }), ...kids.filter(Boolean));
+  const learn = ['"It helped me"', 'Quiz me later', 'My goals list'].map(item), partsBtn = item('Show parts');
+  const later2 = ['Parts from transcripts', 'Swipe through parts'].map(item);
+  const limit = field('limit', 'Apply interest shares to the YouTube feed', 'input', 'checkbox');
+  part('Interests').append(limit);
+  body.replaceChildren(status,
+    group('1. Alter the feed', part('Search'), el('label', {}, 'My library videos in the feed ', out, share), part('Ranking knobs'), part('Interests'), part('Language (of the videos)'), part('Region (country YouTube ranks for)'), part('Feed actions')),
+    group('2. Filters (show and block)', part('Content types'), part('Categories'), part('Filters')),
+    group('3. Preview', views, part('Layout'), partsBtn, ...later2, el('label', { className: 'fk-soon', textContent: 'Custom screens and UI (coming soon)' }),
+      group('Measure and learn', part('Stats'), ...learn)),
+    group('Settings', part('Settings')));
+  let sure = false;
+  const wipe = btn('Clear my library', () => {
+    const n = new Set([...Object.keys(lib), ...Object.keys(pool)]).size;
+    if (!sure) { sure = true; wipe.textContent = 'Click again to delete ' + n + ' videos'; return setTimeout(() => { sure = false; wipe.textContent = 'Clear my library'; }, 5000); }
+    sure = false; wipe.textContent = 'Clear my library';
+    Object.keys(lib).forEach(k => delete lib[k]); Object.keys(pool).forEach(k => delete pool[k]);
+    store('fkLib', lib); store('fkPool', pool);
+    S.saveSeen = false; keepBox.querySelector('input').checked = false; save();   // so it stays empty
+    show(); say('Library cleared. Saving of seen videos is now off.');
+  });
+  const keepBox = field('saveSeen', 'Save videos I see into my library', 'input', 'checkbox');
+  share.parentElement.after(keepBox, wipe);
+  const topicsSec = section('Topics in your feed', field('readTags', 'Also read video tags (uses more data)', 'input', 'checkbox'), dialBox);
+  topicsSec.open = true;
+  drawVibe();
+  byName.Stats.ontoggle = () => byName.Stats.open && drawStats();
+  body.prepend(btn('Library', openLibrary), btn('One-video dials', openDials), vibeBox, topicsSec);
+  document.head.append(el('style', { textContent: `
+    #fk-view{position:fixed;inset:0;z-index:100000;overflow:auto;padding:16px;background:#fff;color:#111;font:14px Roboto,Arial,sans-serif}
+    #fk-view[hidden]{display:none} .fk-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
+    .fk-grid a{display:flex;flex-direction:column;color:inherit;text-decoration:none;gap:4px} .fk-grid img{width:100%;border-radius:8px}
+    html.fk-on :is(${CARD}){transition:opacity .35s} html.fk-on :is(${CARD}):not([data-fk]){opacity:0}
+    #fk-view .fk-grid,#fk-home .fk-grid,.fk-gridded{display:grid!important;grid-template-columns:var(--fk-cols)!important;gap:var(--fk-gap)!important;align-items:start}
+    #fk-view .fk-grid>a{min-width:0;overflow-wrap:anywhere}
+    .fk-gridded>*{width:auto!important;max-width:none!important;min-width:0!important;margin:0!important}
+    .fk-gridded>:not(${CARD},.fk-card){grid-column:1/-1}
+    .fk-map{position:relative;height:80vh;min-height:520px} .fk-map svg{position:absolute;width:100%;height:100%} .fk-map line{stroke:#2457d6;stroke-width:.2}
+    .fk-node{position:absolute;transform:translate(-50%,-50%);display:flex;max-width:30%} .fk-node button{border:2px solid #2457d6;background:#fff;color:#111;border-radius:20px;padding:8px 12px;cursor:pointer}
+    .fk-center button{background:#2457d6;color:#fff;font-size:18px;padding:18px}
+    #fk,#fk-view,#fk-home{--bg:#212121;--fg:#eee;--soft:#333;--line:#555;--acc:#3b6fe0;background:var(--bg);color:var(--fg)!important;font:14px/1.4 Roboto,Arial,sans-serif;text-align:left}
+    #fk{position:fixed;right:10px;bottom:64px;z-index:99999;max-width:min(300px,88vw);border:2px solid var(--acc);border-radius:12px}
+    #fk>summary{padding:10px 14px;font-weight:700;cursor:pointer} #fk>summary::after{content:attr(data-state);font-weight:400;opacity:.7;margin-left:8px;font-size:12px}
+    #fk .fk-body{max-height:62vh;overflow:auto;padding:0 12px 12px}
+    #fk :is(label,summary,div,b,p,li,output,details),#fk-view :is(h2,b,small,p),#fk-home :is(h2,b,small,p){color:var(--fg)!important}
+    #fk button,#fk-view button{font:600 13px Roboto,Arial,sans-serif;color:#fff!important;background:var(--soft);border:1px solid var(--line);border-radius:18px;padding:8px 12px;margin:3px;cursor:pointer;box-shadow:0 1px 2px #0006}
+    #fk button:active,#fk-view button:active{transform:translateY(1px)} #fk .fk-seg{display:flex} #fk .fk-seg button{flex:1;padding:7px 4px} #fk .fk-seg button[aria-pressed=true]{background:var(--acc);border-color:var(--acc)}
+    #fk :is(input,select,textarea){font:inherit;color:#111;background:#eee;border:1px solid var(--line);border-radius:6px;padding:4px;accent-color:var(--acc)}
+    #fk .fk-body>details{border-top:1px solid var(--line);padding:6px 0} #fk summary{cursor:pointer;font-weight:700} #fk label{display:block;margin:8px 0} #fk meter{display:block;width:100%}
+    #fk input[type=range],#fk textarea,#fk input[type=text]{display:block;width:100%;box-sizing:border-box} #fk input[type=number]{width:60px} #fk textarea{height:56px} #fk a{color:#8ab4ff}
+    #fk-home{padding:16px 24px} html.fk-onlylib :is(ytd-rich-grid-renderer,ytm-rich-grid-renderer,ytd-background-promo-renderer){display:none!important}
+    #fk-home .fk-grid a{display:flex;flex-direction:column;gap:6px;color:inherit;text-decoration:none;min-width:0;overflow-wrap:anywhere} #fk-home img{width:100%;border-radius:12px} #fk-home small{opacity:.7}
+    :is(#fk-home,#fk-view) b,.fk-gridded :is(#video-title,h3){display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:var(--fk-lines,2)!important;overflow:hidden}
+    html.fk-nothumbs :is(#fk-home img,#fk-view img,.fk-gridded ytd-thumbnail,.fk-gridded yt-thumbnail-view-model){display:none!important}
+    #fk-view{background:var(--bg);color:var(--fg)}
+    :is(#fk-home,#fk-view) img{aspect-ratio:16/9;object-fit:cover;background:var(--soft)} #fk .fk-pick{align-items:center}
+    #fk .fk-group{border-top:1px solid var(--line);padding:8px 0} #fk .fk-group>summary{font-size:15px} #fk .fk-group>details{margin-left:10px;padding:4px 0}
+    .fk-only>:not(.fk-card){display:none!important}
+    .fk-card{display:flex;flex-direction:column;gap:4px;box-sizing:border-box;min-width:0;width:calc(100% / var(--ytd-rich-grid-items-per-row,1) - 16px);margin:8px;color:inherit;text-decoration:none;overflow-wrap:anywhere;font:14px/1.4 Roboto,Arial,sans-serif}
+    .fk-card img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:10px} .fk-card small{opacity:.7} .fk-nothumbs .fk-card img{display:none}
+    .fk-card b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--fk-lines,2);overflow:hidden}
+    .fk-chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 8px 10px} .fk-chips button{font:12px Roboto,Arial,sans-serif;color:inherit;background:#8883;border:1px solid #8886;border-radius:14px;padding:5px 10px;cursor:pointer}
+    .fk-pie{width:180px;height:180px;border-radius:50%;margin:12px auto} #fk-view label{display:block;margin:10px 0} #fk-view input:not([type=checkbox]){width:100%;box-sizing:border-box}
+    #fk-view .fk-one{grid-template-columns:minmax(0,420px)!important}
+    #fk-reel{position:fixed;inset:0;z-index:100001;background:#000;color:#eee;display:flex;flex-direction:column;gap:8px;padding:8px;font:15px Roboto,Arial,sans-serif;text-align:center}
+    #fk-reel[hidden]{display:none} #fk-reel iframe{width:100%;aspect-ratio:16/9;max-height:65vh;border:0} #fk-reel .fk-pad{flex:1;display:flex;flex-direction:column;justify-content:center;gap:8px;touch-action:none;font-size:18px}
+    #fk-reel button{font:600 14px Roboto,Arial,sans-serif;color:#fff;background:#333;border:1px solid #666;border-radius:18px;padding:8px 14px;margin:3px} #fk-reel a{color:#8ab4ff;margin-left:8px}
+    #fk .fk-word{display:flex;gap:6px;align-items:center;margin:4px 0} #fk .fk-word span{flex:1}
+    #fk .fk-tiles{display:flex;gap:6px} #fk .fk-tiles>div{flex:1;background:var(--soft);border-radius:10px;padding:8px;text-align:center} #fk .fk-tiles b{display:block;font-size:20px} #fk h4{margin:14px 0 6px}
+    .fk-bar{height:8px;background:#8884;border-radius:4px;overflow:hidden;margin:2px 0 8px} .fk-bar i{display:block;height:100%;background:#3b6fe0}
+    .fk-chart{display:flex;gap:12px;align-items:center} .fk-donut{width:96px;height:96px;flex:none;border-radius:50%;mask:radial-gradient(circle,#0000 45%,#000 46%)}
+    .fk-badge{font:12px Roboto,Arial,sans-serif;color:#3b82f6;padding:4px 0}
+    ytd-rich-grid-row,ytd-rich-grid-row>#contents{display:contents!important}
+    @media (prefers-color-scheme:dark){#fk{background:#212121;color:#eee}#fk a{color:#8ab4ff}}` }));
+  document.body.append(panel, view, stage);
+  drawPickers(); drawStats();
+  new MutationObserver(list => { if (list.some(m => !m.target.parentElement?.closest('#fk, #fk-view, #fk-reel, .fk-card') && !m.target.closest?.('#fk, #fk-view, #fk-home'))) later(); }).observe(document.body, { childList: true, subtree: true });
+  addEventListener('yt-navigate-finish', later);
+  apply();
+})();
