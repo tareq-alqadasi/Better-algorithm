@@ -18,15 +18,6 @@ Go to Waterfox's Settings and look for an option named "Install extension from f
 4. Choose Your Manifest: In the file picker that opens, navigate to your extension's folder and select the manifest.json file.
 
 # الباقي :
-ws:v0.30
+?
 
 # الاختبارات :
-1 buffer
-2 fetch lang
-
-١ lib feed
-٢ lang fetch at lib
-٣ all in all hierarchy (widget and lib)
- ٤ مدير المصادر at lib
-٥ البحث
-
